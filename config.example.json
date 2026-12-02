@@ -1,0 +1,64 @@
+{
+  "secret": "REPLACE_ME (run: node src/bridge.mjs gensecret)",
+  "mode": "approve",
+  "pollSeconds": 60,
+  "uploadResults": true,
+  "timeoutMinutes": 60,
+  "addDirs": [
+    "C:\\path\\to\\repos\\project-a",
+    "C:\\path\\to\\repos\\project-b"
+  ],
+  "executor": [
+    "agy",
+    "--mode", "accept-edits",
+    "--print-timeout", "60m",
+    "{add_dirs}",
+    "--settings", "{settings}",
+    "-p", "{prompt}"
+  ],
+  "promptPreamble": "You are running headless with a strict command allowlist. Shell rules: issue ONE simple command per call; never chain with ; & | or redirect (> <) or use $(); do not cd/Set-Location, use absolute paths and `git -C <repo path> <subcommand>` instead. Never push, reset, clean or delete. If a command is denied, report it and continue with what you can do; do not try to work around the block.",
+  "permissions": {
+    "allow": [
+      "read_file(C:\\path\\to\\repos\\)",
+      "write_file(C:\\path\\to\\repos\\)",
+      "command(regex:(?i)^git -C \"?C:\\\\path\\\\to\\\\repos\\\\[^\\s;&|$<>\"]+\"? (?:status|diff|log|show|branch|fetch|pull|add|commit)(?:\\s[^;&|$<>]*)?$)",
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "command(git add)",
+      "command(git commit)",
+      "command(nvidia-smi)",
+      "command(npm test)",
+      "command(npm run)",
+      "command(pytest)",
+      "command(Get-ScheduledTask)",
+      "command(Get-ChildItem)",
+      "command(Get-Content)",
+      "command(Select-String)"
+    ],
+    "deny": [
+      "read_file(C:\\Users\\you\\.ssh)",
+      "read_file(C:\\path\\to\\gravitybridge\\credentials.json)",
+      "read_file(C:\\path\\to\\gravitybridge\\data\\token.json)",
+      "read_file(C:\\path\\to\\gravitybridge\\config.json)",
+      "write_file(C:\\path\\to\\gravitybridge\\config.json)",
+      "write_file(C:\\path\\to\\gravitybridge\\src)",
+      "command(git push)",
+      "command(git reset)",
+      "command(git clean)",
+      "command(Remove-Item)",
+      "command(rm)",
+      "command(del)",
+      "command(curl)",
+      "command(Invoke-WebRequest)",
+      "command(Invoke-Expression)",
+      "command(iex)",
+      "command(powershell)",
+      "command(pwsh)",
+      "command(cmd)",
+      "command(Register-ScheduledTask)",
+      "command(schtasks)",
+      "command(reg)"
+    ]
+  }
+}

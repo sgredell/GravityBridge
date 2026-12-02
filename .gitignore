@@ -1,0 +1,14 @@
+# Secrets & local state: never commit
+config.json
+credentials.json
+client_secret*.json
+token*.json
+.env
+.env.*
+data/
+
+# Tooling
+node_modules/
+*.log
+.DS_Store
+Thumbs.db

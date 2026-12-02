@@ -1,0 +1,1 @@
+{"name":"gravitybridge","version":"0.1.0","type":"module","private":true,"scripts":{"auth":"node src/bridge.mjs auth","once":"node src/bridge.mjs once","start":"node src/bridge.mjs watch","pending":"node src/bridge.mjs pending"}}
