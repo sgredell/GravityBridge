@@ -16,25 +16,24 @@
     "--settings", "{settings}",
     "-p", "{prompt}"
   ],
-  "promptPreamble": "You are running headless with a strict command allowlist. Shell rules: issue ONE simple command per call; never chain with ; & | or redirect (> <) or use $(); do not cd/Set-Location, use absolute paths and `git -C <repo path> <subcommand>` instead. Never push, reset, clean or delete. If a command is denied, report it and continue with what you can do; do not try to work around the block.",
+  "promptPreamble": "You are running headless with a strict command allowlist. Shell rules: issue ONE simple command per call; never chain with ; & | or redirect (> <) or use $(), backticks, or newlines; do not cd/Set-Location, use absolute paths and `git -C <repo path> <subcommand>` instead. Never push, reset, clean or delete. If a command is denied, report it and continue with what you can do; do not try to work around the block.",
   "permissions": {
     "allow": [
       "read_file(C:\\path\\to\\repos\\)",
       "write_file(C:\\path\\to\\repos\\)",
-      "command(regex:(?i)^git -C \"?C:\\\\path\\\\to\\\\repos\\\\[^\\s;&|$<>\"]+\"? (?:status|diff|log|show|branch|fetch|pull|add|commit)(?:\\s[^;&|$<>]*)?$)",
+      "command(regex:(?i)^git -C \"?C:\\\\path\\\\to\\\\repos\\\\[^\\s;&|$<>\"`]+\"? (?:status|diff|log|show|branch|fetch|pull|add|commit)(?:[ \\t][^;&|$<>\\r\\n`]*)?$)",
       "command(git status)",
       "command(git diff)",
       "command(git log)",
       "command(git add)",
       "command(git commit)",
+      "command(node --test)",
       "command(nvidia-smi)",
       "command(npm test)",
       "command(npm run)",
       "command(pytest)",
       "command(Get-ScheduledTask)",
-      "command(Get-ChildItem)",
-      "command(Get-Content)",
-      "command(Select-String)"
+      "command(Get-ChildItem)"
     ],
     "deny": [
       "read_file(C:\\Users\\you\\.ssh)",
