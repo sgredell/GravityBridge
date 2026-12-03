@@ -22,8 +22,8 @@ flowchart LR
 - **Zero inbound attack surface:** pure outbound polling, so nothing on the workstation listens to the internet.
 - **Least-privilege headless execution:** every run gets a per-task permission allowlist and denylist. `--dangerously-skip-permissions` is never used. Commands are matched as single, unchained invocations without `;`, `&`, `|`, `$`, `<`, `>`, `\r`, `\n`, or backticks `` ` ``, so `git status; rm -rf x` or multiline/backtick smuggling doesn't pass as `git status`.
 - **Layered task authentication:** a task must match a high-entropy secret filename prefix, be **owned by** the authenticated Drive account (enforced both in the Drive query and client-side via `owners(me)`), pass strict `fileId` validation (`/^[A-Za-z0-9_-]+$/`), and clear the execution mode gate (`dry-run`, `approve`, or `auto`).
-- **Pre-execute checkpointing & atomic state:** tasks are keyed by Drive `(fileId, modifiedTime)` and checkpointed atomically (write to sibling `.tmp` + rename) *after* non-empty content downloads succeed and *immediately before* execution or approval queueing—so transient download failures or mid-edit empty docs never drop a task, and crashes never replay side effects.
-- **Resilient daemon lifecycle & observability:** Drive API pagination (`orderBy: "modifiedTime desc"`), 30 s HTTP timeouts with bounded exponential backoff + jitter (honoring `Retry-After`) and reactive 401 token refresh, full child process-tree termination on timeout (`taskkill /T /F` on Windows, process-group `SIGTERM`/`SIGKILL` on POSIX), graceful `SIGINT`/`SIGTERM` shutdown, secret-redacted logging to `data/bridge.log`, and a `data/health.json` heartbeat inspected via `status`.
+- **Pre-execute checkpointing & atomic state:** tasks are keyed by Drive `(fileId, modifiedTime)`, sorted FIFO (oldest-first), isolated per task so one failing doc never blocks others, and checkpointed atomically (`0o600` temp file + rename) *after* non-empty content downloads succeed and *immediately before* execution or approval queueing—with a `modifiedTime` watermark keeping polls O(new tasks).
+- **Resilient daemon lifecycle & observability:** Drive API pagination (`orderBy: "modifiedTime desc"`), 30 s HTTP timeouts with bounded exponential backoff + jitter (honoring `Retry-After`) and reactive 401 token refresh, full child process-tree termination on timeout or `SIGINT`/`SIGTERM` (`taskkill /T /F` on Windows, process-group `SIGTERM`/`SIGKILL` on POSIX), secret-redacted logging to `data/bridge.log`, and a `data/health.json` heartbeat inspected via `status`.
 - **Zero dependencies:** Node.js 18+ standard library only (`fetch`, `crypto`, `child_process`, `node:test`). OAuth uses loopback redirect plus PKCE with a 5-minute callback timeout.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the design rationale and threat model.
@@ -126,7 +126,7 @@ npm test        # runs `node --test`
 - `findTasks`: exact prefix matching, client-side `owners(me)` enforcement, `orderBy=modifiedTime desc`, and `nextPageToken` pagination.
 - `validateConfig`, `isValidFileId`, `extractSlug`, and `writeJsonAtomic`.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs `node --test` across Node 18, 20, and 22 on both `ubuntu-latest` and `windows-latest`.
+GitHub Actions (`.github/workflows/ci.yml`) runs `node --test` with `contents: read` permissions across Node 18, 20, 22, and 24 on both `ubuntu-latest` and `windows-latest`.
 
 ## Configuration (`config.json`)
 Configuration is validated fail-fast at startup (`mode` in `dry-run`/`approve`/`auto`, non-empty `executor` string array, finite positive `pollSeconds` and `timeoutMinutes`, and a valid `>=16` base64url `secret`).
@@ -145,7 +145,7 @@ Configuration is validated fail-fast at startup (`mode` in `dry-run`/`approve`/`
 ### Permission rules on Windows
 In this version of `agy` on Windows, plain `command(git status)` prefix rules don't match, but `regex:` rules do. The bridge compiles your readable rules at launch:
 - **allow** `command(x)` becomes ``(?i)^x(?:[ \t][^;&|$<>\r\n`]*)?$``: case-insensitive command plus single-line arguments separated by space/tab (`[ \t]`, not `\s`), with no chaining, piping, substitution, redirection, newlines, or backticks.
-- **deny** `command(x)` becomes a case-insensitive match for `x` *anywhere* in the input, including after `;`, `&`, `|`, `(`, whitespace, newlines, or backticks.
+- **deny** `command(x)` becomes a case-insensitive match for `x` (including `.exe` and `/`- or `\`-qualified paths) *anywhere* in the input, including after `;`, `&`, `|`, `(`, whitespace, newlines, or backticks.
 
 Deny rules are evaluated before allow rules. Avoid allowlisting unrestricted shell file readers (such as `Get-Content` or `Select-String`) that could bypass `read_file` denylists for `config.json`, `credentials.json`, or `.ssh`. In headless mode, any tool call that isn't allowed aborts the run, so scope rules deliberately for the commands your tasks need.
 

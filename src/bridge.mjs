@@ -61,11 +61,11 @@ function readJson(filePath, fallback) {
   return fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, "utf8")) : fallback;
 }
 
-export function writeJsonAtomic(filePath, value) {
+export function writeJsonAtomic(filePath, value, mode = 0o600) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: "utf8", mode });
     fs.renameSync(tmp, filePath);
   } catch (err) {
     try {
@@ -342,9 +342,12 @@ async function drive(pathAndQuery, init = {}, raw = false) {
 }
 
 // ---------- Drive task discovery ----------
-export async function findTasks(cfg, driveFn = drive) {
+export async function findTasks(cfg, driveFn = drive, options = {}) {
   const prefix = `agbridge-${cfg.secret}`;
-  const q = `name contains '${prefix}' and trashed=false and 'me' in owners`;
+  let q = `name contains '${prefix}' and trashed=false and 'me' in owners`;
+  if (typeof options.since === "string" && /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/.test(options.since)) {
+    q += ` and modifiedTime > '${options.since}'`;
+  }
   const files = [];
   const seenTokens = new Set();
   let pageToken = "";
@@ -415,7 +418,7 @@ export function compilePermissions(p) {
       if (!m || m[1].startsWith("regex:")) return r;
       const x = esc(m[1]);
       return deny
-        ? `command(regex:(?i)^[\\s\\S]*(?:^|[\\s;&|(\`])${x}(?:[\\s\`;|&)][\\s\\S]*)?$)`
+        ? `command(regex:(?i)^[\\s\\S]*(?:^|[\\s;&|(\`/\\\\])${x}(?:\\.exe)?(?:[\\s\`;|&)][\\s\\S]*)?$)`
         : `command(regex:(?i)^${x}(?:[ \\t][^;&|$<>\\r\\n\`]*)?$)`;
     });
   return { ...base, allow: conv(base.allow, false), deny: conv(base.deny, true) };
@@ -462,7 +465,7 @@ function killProcessTree(p) {
   return escalation;
 }
 
-function runExecutor(cfg, id, prompt) {
+function runExecutor(cfg, id, prompt, signal) {
   if (!isValidFileId(id)) throw new Error(`Invalid fileId: ${String(id)}`);
   const dir = path.join(cfg.workRoot, id);
   fs.mkdirSync(dir, { recursive: true });
@@ -495,6 +498,7 @@ function runExecutor(cfg, id, prompt) {
     if (p.stderr) p.stderr.setEncoding("utf8");
     let buf = "";
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     let killEscalationTimer = null;
     const cap = (d) => {
@@ -504,11 +508,23 @@ function runExecutor(cfg, id, prompt) {
     p.stdout?.on("data", cap);
     p.stderr?.on("data", cap);
 
+    const onAbort = () => {
+      if (settled || aborted) return;
+      aborted = true;
+      cap("\n[GravityBridge] Shutdown requested; terminating process tree.\n");
+      killEscalationTimer = killProcessTree(p);
+    };
+    if (signal) {
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+
     const finish = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       out.end();
       resolve(result);
     };
@@ -535,10 +551,10 @@ function runExecutor(cfg, id, prompt) {
   });
 }
 
-async function execute(cfg, task) {
+async function execute(cfg, task, signal) {
   const slug = task.slug || extractSlug(task.name || "", cfg.secret, task.id);
   log("Running task", `${slug} (${task.id})`);
-  const r = await runExecutor(cfg, task.id, task.content);
+  const r = await runExecutor(cfg, task.id, task.content, signal);
   log("Task finished", `${slug} (${task.id})`, "exit", r.code, r.timedOut ? "(timed out)" : "");
   if (cfg.uploadResults) {
     try {
@@ -570,6 +586,8 @@ function updateHealth(patch) {
   return next;
 }
 
+const WATERMARK_SKEW_MS = 5 * 60 * 1000;
+
 export async function poll(cfg, deps = {}) {
   const {
     findTasks: findTasksFn = findTasks,
@@ -580,44 +598,81 @@ export async function poll(cfg, deps = {}) {
     stateFile = P.state,
     pendingDir = P.pending,
     log: logFn = log,
+    signal,
   } = deps;
 
   const state = readJsonFn(stateFile, { seen: {} }) || { seen: {} };
   if (!state.seen || typeof state.seen !== "object") state.seen = {};
 
-  const files = await findTasksFn(cfg);
-  const processed = [];
+  let since;
+  if (typeof state.watermark === "string") {
+    const ms = Date.parse(state.watermark);
+    if (Number.isFinite(ms)) since = new Date(Math.max(0, ms - WATERMARK_SKEW_MS)).toISOString();
+  }
 
-  for (const f of files) {
+  const files = await findTasksFn(cfg, undefined, since ? { since } : {});
+  // Process oldest-first (FIFO) so tasks queued within the same poll window run in order.
+  const ordered = [...files].sort((a, b) =>
+    String(a.modifiedTime || "").localeCompare(String(b.modifiedTime || ""))
+  );
+  const processed = [];
+  const errors = [];
+  let maxSeenTime = typeof state.watermark === "string" ? state.watermark : "";
+
+  for (const f of ordered) {
+    if (signal?.aborted) break;
     if (!isValidFileId(f.id)) {
       logFn("Skipping task with invalid fileId:", String(f.id));
       continue;
     }
-    if (state.seen[f.id] === f.modifiedTime) continue;
+    if (state.seen[f.id] === f.modifiedTime) {
+      if (f.modifiedTime && f.modifiedTime > maxSeenTime) maxSeenTime = f.modifiedTime;
+      continue;
+    }
 
-    // Fetch content BEFORE checkpointing so transient download errors or
-    // mid-edit empty documents never permanently drop a task.
-    const rawContent = await fetchContentFn(f);
+    const slug = extractSlug(f.name, cfg.secret, f.id);
+    let rawContent;
+    try {
+      // Fetch content BEFORE checkpointing so transient download errors or
+      // mid-edit empty documents never permanently drop a task.
+      rawContent = await fetchContentFn(f);
+    } catch (err) {
+      logFn("Task fetch failed:", `${slug} (${f.id})`, err?.message || String(err));
+      errors.push(err);
+      continue;
+    }
+
     const content = typeof rawContent === "string" ? rawContent.trim() : "";
     if (!content) continue;
 
-    const slug = extractSlug(f.name, cfg.secret, f.id);
     const task = { id: f.id, slug, content };
 
     // Pre-execute checkpoint: mark seen immediately before side effects or queueing.
     state.seen[f.id] = f.modifiedTime;
+    if (f.modifiedTime && f.modifiedTime > maxSeenTime) maxSeenTime = f.modifiedTime;
     writeJsonFn(stateFile, state);
 
-    if (cfg.mode === "auto") {
-      await executeFn(cfg, task);
-    } else if (cfg.mode === "approve") {
-      writeJsonFn(pendingFile(f.id, pendingDir), task);
-      logFn("Pending approval:", `${slug} (${f.id})`, `(node src/bridge.mjs approve ${f.id})`);
-    } else {
-      logFn("[dry-run]", `${slug} (${f.id})\n` + content);
+    try {
+      if (cfg.mode === "auto") {
+        await executeFn(cfg, task, signal);
+      } else if (cfg.mode === "approve") {
+        writeJsonFn(pendingFile(f.id, pendingDir), task);
+        logFn("Pending approval:", `${slug} (${f.id})`, `(node src/bridge.mjs approve ${f.id})`);
+      } else {
+        logFn("[dry-run]", `${slug} (${f.id})\n` + content);
+      }
+      processed.push(task);
+    } catch (err) {
+      logFn("Task execution error:", `${slug} (${f.id})`, err?.message || String(err));
+      errors.push(err);
     }
-    processed.push(task);
   }
+
+  if (errors.length === 0 && maxSeenTime && maxSeenTime !== state.watermark) {
+    state.watermark = maxSeenTime;
+    writeJsonFn(stateFile, state);
+  }
+  if (errors.length > 0) throw errors[0];
   return processed;
 }
 
@@ -657,6 +712,7 @@ function printStatus() {
 
 async function runWatch(cfg) {
   ensureDirs(true);
+  const shutdownAc = new AbortController();
   let stopping = false;
   let wakeSleep = null;
 
@@ -664,41 +720,54 @@ async function runWatch(cfg) {
     if (stopping) return;
     stopping = true;
     log(`Received ${sig}; shutting down gracefully...`);
+    shutdownAc.abort();
     if (wakeSleep) wakeSleep();
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
 
-  updateHealth({
-    startedAt: new Date().toISOString(),
-    pid: process.pid,
-    mode: cfg.mode,
-  });
+  try {
+    updateHealth({
+      startedAt: new Date().toISOString(),
+      pid: process.pid,
+      mode: cfg.mode,
+    });
+  } catch (e) {
+    log("health write error:", e.message);
+  }
   log(`Watching Drive every ${cfg.pollSeconds}s, mode=${cfg.mode}`);
 
   try {
     while (!stopping) {
       const pollStartedAt = new Date().toISOString();
       try {
-        await poll(cfg);
-        updateHealth({
-          pid: process.pid,
-          mode: cfg.mode,
-          lastPollAt: pollStartedAt,
-          lastSuccessAt: new Date().toISOString(),
-          lastError: null,
-          consecutiveErrors: 0,
-        });
+        await poll(cfg, { signal: shutdownAc.signal });
+        try {
+          updateHealth({
+            pid: process.pid,
+            mode: cfg.mode,
+            lastPollAt: pollStartedAt,
+            lastSuccessAt: new Date().toISOString(),
+            lastError: null,
+            consecutiveErrors: 0,
+          });
+        } catch (he) {
+          log("health write error:", he.message);
+        }
       } catch (e) {
         log("poll error:", e.message);
-        const prev = readJson(P.health, { consecutiveErrors: 0 });
-        updateHealth({
-          pid: process.pid,
-          mode: cfg.mode,
-          lastPollAt: pollStartedAt,
-          lastError: e.message,
-          consecutiveErrors: (prev.consecutiveErrors || 0) + 1,
-        });
+        try {
+          const prev = readJson(P.health, { consecutiveErrors: 0 });
+          updateHealth({
+            pid: process.pid,
+            mode: cfg.mode,
+            lastPollAt: pollStartedAt,
+            lastError: e.message,
+            consecutiveErrors: (prev.consecutiveErrors || 0) + 1,
+          });
+        } catch (he) {
+          log("health write error:", he.message);
+        }
       }
       if (stopping) break;
       await new Promise((resolve) => {

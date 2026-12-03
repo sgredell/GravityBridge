@@ -79,13 +79,15 @@ test("compilePermissions: deny precedence over allow", () => {
   assert.equal(isCommandAllowed(compiled, "GIT PUSH origin main"), false);
   assert.equal(isCommandAllowed(compiled, "git status; rm -rf /"), false);
 
-  // Deny regex matches chained and backtick-invoked denied commands.
+  // Deny regex matches chained, backtick-invoked, .exe, and path-qualified denied commands.
   const rmDeny = toRegExp(compiled.deny[1]);
   assert.equal(rmDeny.test("rm -rf /"), true);
   assert.equal(rmDeny.test("git status;rm foo"), true);
   assert.equal(rmDeny.test("git status && RM foo"), true);
   assert.equal(rmDeny.test("echo `rm foo`"), true);
   assert.equal(rmDeny.test("git status\nrm foo"), true);
+  assert.equal(rmDeny.test("/bin/rm -rf /tmp/x"), true);
+  assert.equal(rmDeny.test("C:\\tools\\rm.exe foo"), true);
   assert.equal(rmDeny.test("format"), false);
 });
 
@@ -422,6 +424,95 @@ test("findTasks: enforces exact prefix, client-side owners(me), ordering, and pa
     results.map((f) => f.id),
     ["id_exact_owner", "id_page2_owner"]
   );
+
+  // When options.since is provided, findTasks adds modifiedTime > '...' to q.
+  const sinceCalls = [];
+  await findTasks(
+    { secret: TEST_SECRET },
+    async (url) => {
+      sinceCalls.push(url);
+      return { files: [] };
+    },
+    { since: "2026-01-01T00:00:00.000Z" }
+  );
+  const sinceQ = new URL("https://www.googleapis.com" + sinceCalls[0]).searchParams.get("q") || "";
+  assert.match(sinceQ, /modifiedTime > '2026-01-01T00:00:00\.000Z'/);
+});
+
+test("poll: executes in FIFO order, isolates poison-pill fetch errors, and advances watermark", async () => {
+  const tmp = makeTempDir();
+  try {
+    const stateFile = path.join(tmp, "state.json");
+    const pendingDir = path.join(tmp, "pending");
+    const cfg = { secret: TEST_SECRET, mode: "auto", executor: ["agy"] };
+
+    const seenSinceArgs = [];
+    const executed = [];
+
+    // Return newest-first (as Drive orderBy=modifiedTime desc does) with a poison-pill in the middle.
+    const files = [
+      {
+        id: "task_third",
+        name: `agbridge-${TEST_SECRET}-third`,
+        mimeType: "text/plain",
+        modifiedTime: "2026-01-01T10:02:00.000Z",
+        owners: [{ me: true }],
+      },
+      {
+        id: "task_poison",
+        name: `agbridge-${TEST_SECRET}-too-big`,
+        mimeType: "application/vnd.google-apps.document",
+        modifiedTime: "2026-01-01T10:01:00.000Z",
+        owners: [{ me: true }],
+      },
+      {
+        id: "task_first",
+        name: `agbridge-${TEST_SECRET}-first`,
+        mimeType: "text/plain",
+        modifiedTime: "2026-01-01T10:00:00.000Z",
+        owners: [{ me: true }],
+      },
+    ];
+
+    let failPoison = true;
+    const deps = {
+      stateFile,
+      pendingDir,
+      log: () => {},
+      findTasks: async (c, _driveFn, opts) => {
+        seenSinceArgs.push(opts?.since);
+        return findTasks(c, async () => ({ files }), opts);
+      },
+      fetchContent: async (f) => {
+        if (f.id === "task_poison" && failPoison) {
+          throw new Error("Drive 403: exportSizeLimitExceeded");
+        }
+        return `Body for ${f.id}`;
+      },
+      execute: async (_cfg, task) => executed.push(task.id),
+    };
+
+    // First poll: task_first and task_third run in FIFO order despite task_poison failing;
+    // watermark does not advance while errors occurred.
+    await assert.rejects(() => poll(cfg, deps), /exportSizeLimitExceeded/);
+    assert.deepEqual(executed, ["task_first", "task_third"]);
+    const afterFirst = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(afterFirst.watermark, undefined);
+    assert.equal(seenSinceArgs[0], undefined);
+
+    // Second poll: poison-pill resolves; watermark advances to latest modifiedTime.
+    failPoison = false;
+    await poll(cfg, deps);
+    assert.deepEqual(executed, ["task_first", "task_third", "task_poison"]);
+    const afterSecond = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    assert.equal(afterSecond.watermark, "2026-01-01T10:02:00.000Z");
+
+    // Third poll: passes since = watermark - 5m skew to findTasks.
+    await poll(cfg, deps);
+    assert.equal(seenSinceArgs[2], "2026-01-01T09:57:00.000Z");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("validateConfig: accepts valid configs and fails fast on invalid values", () => {
